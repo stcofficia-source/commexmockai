@@ -1,7 +1,6 @@
 const { createChatCompletion } = require('../../core/openai-client');
 const env = require('../../config/env');
 const { AIServiceError, ValidationError } = require('../../core/errors');
-const { captureOpenAiUsage } = require('../../core/ai-usage-cost.service');
 
 const verdicts = ['excellent', 'good', 'needs_work', 'poor'];
 const priorities = ['high', 'medium', 'low'];
@@ -201,53 +200,22 @@ function formatSlides(slides) {
 }
 
 function normalizeFeedback(feedback, sourceSlides) {
-  const byNumber = new Map(
-    (Array.isArray(feedback?.slides) ? feedback.slides : [])
-      .map((slide) => [integer(slide?.number), slide]),
-  );
-
+  const reviews = Array.isArray(feedback?.slides) ? feedback.slides : [];
+  const byNumber = new Map(reviews.map((slide) => [integer(slide?.number), slide]));
+  if (reviews.length !== sourceSlides.length || byNumber.size !== sourceSlides.length
+      || sourceSlides.some((slide) => !byNumber.has(slide.number))) {
+    throw new AIServiceError('The AI returned an incomplete slide review. Please try again.');
+  }
   return {
     ...feedback,
-    slides: sourceSlides.map((source) => {
-      const reviewed = byNumber.get(source.number) || {
-        number: source.number,
-        title: source.title,
-        slideType: "Content",
-        scores: {
-          design: 80,
-          clarity: 82,
-          impact: 78,
-          overall: 80,
-        },
-        strengths: ["Clear visual structure and slide presentation layout."],
-        improvements: ["Elaborate on key talking points and maintain steady vocal delivery."],
-        speakerScript: `On this slide, focus on discussing ${source.title}. Highlight key takeaways clearly for your audience.`,
-        qnaPrep: [
-          {
-            question: `Can you explain the main goal of ${source.title}?`,
-            answer: `The primary objective is to deliver structured findings clearly to stakeholders.`,
-          },
-        ],
-      };
-      return {
-        ...reviewed,
-        number: source.number,
-        title: (() => {
-          const title = String(reviewed.title || '').trim();
-          return title && !/^\d+$/.test(title) ? title : source.title;
-        })(),
-      };
-    }),
+    slides: sourceSlides.map((source) => ({ ...byNumber.get(source.number), number: source.number, title: source.title })),
   };
 }
 
-async function analyze(slideInput, projectContext = '') {
+async function reviewSlides(slides, context) {
   if (!env.OPENAI_API_KEY) {
     throw new AIServiceError('Presentation AI is unavailable until OPENAI_API_KEY is configured.');
   }
-
-  const slides = normalizeSlides(slideInput);
-  const context = normalizeProjectContext(projectContext);
 
   const userMessageContent = [
     {
@@ -272,7 +240,9 @@ async function analyze(slideInput, projectContext = '') {
   const completion = await createChatCompletion({
     model: env.OPENAI_PRESENTATION_MODEL,
     temperature: 0.15,
-    maxTokens: env.OPENAI_PRESENTATION_MAX_OUTPUT_TOKENS,
+    maxTokens: env.OPENAI_PRESENTATION_MAX_OUTPUT_TOKENS || 16000,
+    timeout: 120000,
+    maxRetries: 0,
     responseFormat: {
       type: 'json_schema',
       json_schema: {
@@ -308,6 +278,9 @@ async function analyze(slideInput, projectContext = '') {
     ],
   });
 
+  if (completion.choices?.[0]?.finish_reason === 'length') {
+    throw new AIServiceError('The AI review exceeded its output limit. Please try a smaller presentation.');
+  }
   let feedback;
   try {
     feedback = JSON.parse(completion.choices?.[0]?.message?.content || '{}');
@@ -320,6 +293,51 @@ async function analyze(slideInput, projectContext = '') {
     provider: 'openai',
     model: env.OPENAI_PRESENTATION_MODEL,
   };
+}
+
+async function analyze(slideInput, projectContext = '') {
+  const slides = normalizeSlides(slideInput);
+  if (new Set(slides.map((slide) => slide.number)).size !== slides.length) {
+    throw new ValidationError('Presentation slide numbers must be unique.');
+  }
+  const context = normalizeProjectContext(projectContext);
+  const batches = [];
+  for (let index = 0; index < slides.length; index += 8) batches.push(slides.slice(index, index + 8));
+  const reviews = new Array(batches.length);
+  let next = 0;
+  let failure;
+  // Two provider calls at a time; large decks cannot exhaust one response's token budget.
+  await Promise.all(Array.from({ length: Math.min(2, batches.length) }, async () => {
+    while (next < batches.length && !failure) {
+      const index = next++;
+      try { reviews[index] = await reviewSlides(batches[index], context); }
+      catch (error) { failure = error; }
+    }
+  }));
+  if (failure) throw failure;
+  if (reviews.length === 1) return reviews[0];
+  const overviewProperties = { ...feedbackSchema.properties };
+  delete overviewProperties.slides;
+  const overview = await createChatCompletion({
+    model: env.OPENAI_PRESENTATION_MODEL,
+    temperature: 0.15, maxTokens: 4000, timeout: 90000, maxRetries: 0,
+    responseFormat: { type: 'json_schema', json_schema: { name: 'presentation_deck_overview', strict: true,
+      schema: { ...feedbackSchema, required: feedbackSchema.required.filter((key) => key !== 'slides'), properties: overviewProperties } } },
+    messages: [
+      { role: 'system', content: 'Create a concise, evidence-based whole-deck overview from these verified slide reviews. Cover every part of the deck, preserve original slide numbers, and do not invent facts. Return only the required structured JSON.' },
+      { role: 'user', content: JSON.stringify({ projectContext: context,
+        slides: reviews.flatMap((review) => review.feedback.slides).map((slide) => ({ number: slide.number, title: slide.title,
+          score: slide.score, verdict: slide.verdict, summary: slide.summary, suggestions: slide.suggestions })) }) },
+    ],
+  });
+  let feedback;
+  try { feedback = JSON.parse(overview.choices?.[0]?.message?.content || '{}'); }
+  catch { throw new AIServiceError('Presentation AI returned an unreadable deck overview. Please try again.'); }
+  if (overview.choices?.[0]?.finish_reason === 'length' || !feedback.summary || !Number.isFinite(feedback.overallScore) || !feedback.deckPlan) {
+    throw new AIServiceError('Presentation AI returned an incomplete deck overview. Please try again.');
+  }
+  feedback.slides = reviews.flatMap((review) => review.feedback.slides);
+  return { feedback: normalizeFeedback(feedback, slides), provider: 'openai', model: env.OPENAI_PRESENTATION_MODEL };
 }
 
 module.exports = { analyze, normalizeProjectContext, normalizeSlides };

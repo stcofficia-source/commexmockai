@@ -38,6 +38,7 @@ async function createChatCompletion({
   maxTokens,
   modelOverride,
   timeout = 120000,
+  maxRetries,
 }) {
   const client = getOpenAIClient();
   const selectedModel = model || env.OPENAI_MODEL || 'gpt-4o-mini';
@@ -51,7 +52,7 @@ async function createChatCompletion({
         ...(responseFormat ? { response_format: responseFormat } : {}),
         ...(maxTokens ? { max_completion_tokens: maxTokens } : {}),
       },
-      { timeout },
+      { timeout, ...(maxRetries === undefined ? {} : { maxRetries }) },
     );
 
     captureOpenAiUsage(completion, modelOverride || selectedModel);
